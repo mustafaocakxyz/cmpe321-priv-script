@@ -528,98 +528,137 @@ ls -lh *.db
 
 # PART B — ANALYSIS VIDEO (Section 12)
 
+**Goal for this section:** Do not only read the table. For each experiment, state **who won and who lost**, then explain **why our numbers may differ from textbook slides** because of **how the PDF defines the workload**, not because the engine is “wrong.”
+
 ---
 
 ## Intro to analysis (~1 min)
 
 ### SAY
 
-> "For the analysis section I present three experiments required by the PDF. Setup is documented in `EXPERIMENTS.md` and reproducible via `record.txt` or `python3 run_experiments.py`. We use 100 records, 50 queries, and seed 42 unless noted."
+> "Section twelve is comparative analysis. The PDF does not give target numbers — it asks for setup, a results table, and an explanation of why each strategy behaved as it did. Our numbers live in `EXPERIMENTS.md`; we reproduce them with `record.txt` or `python3 run_experiments.py`. Common setup: one hundred records, fifty queries, seed forty-two. I/O means disk reads plus writes from the final `stats` line."
 
 ### SHOW
 
 - `EXPERIMENTS.md`
 - `record.txt` (scroll briefly)
 
+### SAY
+
+> "One honest note up front: if your table looks different from a textbook chart, that is often expected. The assignment’s workload names — sequential, random, range — are not identical to every lecture example. I will call that out in each experiment."
+
 ---
 
-## 12.1 — Experiment 1: LRU vs MRU (~3–4 min)
+## 12.1 — Experiment 1: LRU vs MRU (~5–6 min)
 
-### SAY (setup)
+### SAY (setup — what we actually ran)
 
-> "Experiment one compares LRU and MRU on sequential and random workloads. We use a small buffer pool of four frames and heap scan index so we isolate replacement policy without B+ tree index traffic. Sequential workload uses wide range search — full table scan. Random uses random primary-key searches."
+> "Experiment one compares LRU and MRU on two PDF workloads: **sequential** and **random**. We fixed **buffer pool size to four** and **index_strategy to heap_scan** so we are not mixing in B+ tree index pages. Important: we did **not** use `stats reset`, so the reported I/O includes **one hundred inserts plus fifty queries** — not queries alone. Sequential mode means fifty **full-table** `range_search` commands on the `budget` field — every data page is touched every time. Random mode means fifty **equality searches** on primary key `id`, but still via **heap scan** because we disabled indexes in this experiment."
 
 ### SHOW — How to reproduce
 
 ```bash
 python3 run_experiments.py
-# OR show record.txt section "Experiment 1"
+# OR record.txt → "## Experiment 1 — LRU vs MRU"
 ```
 
-### SHOW — Table (EXPERIMENTS.md)
+### SHOW — Table (`EXPERIMENTS.md`)
 
 | Workload | LRU I/Os | LRU Hit Rate | MRU I/Os | MRU Hit Rate |
 |----------|----------|--------------|----------|--------------|
 | Sequential | 1744 | 20.8% | 1165 | 48.1% |
 | Random | 1443 | 27.4% | 971 | 52.2% |
 
-### SAY (interpretation)
+### SAY — Winners and losers (read the numbers)
 
-> "I/O count means disk reads plus writes from the stats command. With only four frames, both policies miss often. On our sequential scan, MRU showed lower total I/O and higher hit rate than LRU in this run. The textbook sequential flooding story is: MRU evicts the most recent page, which hurts workloads that revisit pages in order when the working set is larger than the pool. Here, a full range scan touches many pages once; behavior depends on size and access pattern — the important point is we measured the difference by swapping only `replacement_policy` in config. On random PK lookups, both policies are closer, because accesses are spread across pages."
+> "**Sequential row — MRU wins, LRU loses.** MRU has about eleven hundred sixty-five total I/Os versus seventeen forty-four for LRU, and roughly forty-eight percent hit rate versus twenty-one. That is the opposite of the classic ‘sequential flooding’ slide where MRU is the villain and LRU saves you.
+>
+> **Random row — MRU wins again, but the gap is smaller.** MRU is nine seventy-one I/Os versus fourteen forty-three for LRU; hit rates fifty-two versus twenty-seven percent. Same direction: MRU lower I/O, higher hits, on both workloads.
+>
+> So in **our** experiment, MRU is the better policy twice. The PDF still asks us to **discuss sequential flooding** — we do that by explaining **what access pattern we actually measured**, not by pretending LRU won."
 
-### SHOW — Config snippet
+### SAY — Why this differs from the textbook (experiment nature, not a bug)
+
+> "Textbook sequential flooding usually means: you scan pages **in order** with a pool **smaller than the file**, and MRU evicts the page you **just touched**, so the **next** page in the scan is always a miss. That story assumes a **tight sequential pass** and immediate reuse of the ‘most recent’ page.
+>
+> Our PDF **sequential** workload is different: it is **fifty repeated full table scans**, not one pass. With about ten data pages and only **four frames**, each scan cycles page one through ten again and again. With our `OrderedDict` implementation, **MRU evicts from the back** — the most recently used frame — while **older frames at the front can survive** across the ring. On the **next** full scan, early pages like one, two, three are often **still resident**, so MRU gets **more hits** than LRU, which keeps evicting from the **front** and drops page one before the next scan wraps around.
+>
+> Second factor: **heap_scan** on random equality still walks data pages until the PK is found — it is not a single-page index lookup. Both policies see spread-out data access plus catalog pages.
+>
+> Third factor: **no stats reset** — inserts dirtied and touched many pages before the fifty queries, so the buffer state and writebacks are part of the total I/O number. That blurs a pure ‘replacement policy only’ story.
+>
+> **Takeaway for the grader:** We are not claiming MRU is always better. We are claiming that **under this PDF workload, this pool size, and heap_scan**, MRU measured lower I/O. If we reran with query-only stats or a true single sequential pass, the story could change — and we would report that honestly."
+
+### SHOW — Config (only knob that changed)
 
 ```json
 "buffer_pool_size": 4,
+"index_strategy": "heap_scan",
 "replacement_policy": "LRU"
 ```
 
 versus `"MRU"`
 
-### SAY
+### SAY (close 12.1)
 
-> "That is the modular design: one config line changes policy with no code change."
+> "Modularity point: same code, same workload file — one config field switches policy. The lesson is **measure and explain**, not **force the table to match a slide**."
 
 ---
 
-## 12.2 — Experiment 2: Index strategies (~3–4 min)
+## 12.2 — Experiment 2: Index strategies (~5–6 min)
 
-### SAY (setup)
+### SAY (setup — what we actually ran)
 
-> "Experiment two compares heap scan, hash index, and B+ tree on equality and range queries. We load one hundred records, run `stats reset`, then run only the query phase so I/O numbers reflect searches, not bulk insert. Buffer size is four. Equality uses random PK search; range uses random range on the budget field."
+> "Experiment two compares **heap_scan**, **hash_index**, and **bplus_tree** on **equality** and **range** queries. After loading one hundred records we run **`stats reset`**, so the table is **query-phase I/O only** — fairer than experiment one. Buffer size is still four. Equality workload: fifty random **PK searches** on `id`. Range workload: fifty random **`range_search` on `budget`** — an integer field, but **not the primary key**. The PDF’s own table marks hash on range as **N/A fallback**; our generator matches that design."
 
-### SHOW — Table
+### SHOW — Table (`EXPERIMENTS.md`)
 
 | Query Type | HeapScan I/Os | HashIndex I/Os | B+Tree I/Os |
 |------------|---------------|----------------|-------------|
 | Equality | 203 | 42 | 11 |
 | Range | 504 | 506 (heap fallback) | 502 |
 
-### SAY (interpretation)
+### SAY — Equality row: who won and who lost
 
-> "For equality, hash and B+ tree dramatically reduce query I/O versus heap scan — about 203 versus 42 versus 11 in our table. Hash indexes only support equality on the primary key; for range on budget, the project requires hash to fall back to heap, so hash and heap are similar near five hundred I/Os. B+ tree on range for a non-PK field also scans heap pages in our design, so all three are high for that row. For range on the primary key, B+ tree would use leaf chains — that is implemented in `bplus_tree.range_search`."
+> "**Winner on equality: B+ tree** — only **eleven** total I/Os in our run. **Second: hash** — forty-two I/Os. **Clear loser: heap scan** — two hundred three I/Os. So indexes **do** beat the baseline by a wide margin; that part **matches** database intuition.
+>
+> What **does not** match some textbooks: **hash is not first** — B+ tree is lower than hash. That surprises people who expect ‘hash always wins equality.’ At **N equals one hundred**, our B+ tree is **very shallow** — basically meta page plus one leaf — only a couple of index pages to touch. Hash always reads the **big bucket directory on index page one**, may verify the primary slot with an extra data-page read, then we read the data page again in `search_record`. Small N plus a four-frame buffer favors a **tiny B+ tree** over hash’s per-lookup work. That is **scale and implementation detail**, not ‘hash is broken.’"
+
+### SAY — Range row: who won and who lost (and why it looks like a tie)
+
+> "**No real winner on range — all three lose equally.** Heap five oh four, hash five oh six, B+ tree five oh two I/Os. Nobody ‘dominates’ because **this experiment never tests B+ tree range on the primary key.**
+>
+> Our code only uses `bplus_tree.range_search` when the range field **is the PK**. The workload generator ranges on **`budget`**, so **all three strategies scan heap data pages** — hash explicitly **falls back** per project spec, and B+ tree does the same for non-PK fields. The PDF **expects** hash not to help on range; similar numbers for B+ tree here are **correct**, not a failure.
+>
+> If we wanted the textbook picture ‘B+ tree crushes range,’ we would need a **different workload** — for example `range_search` on **`id`**, the PK — and we would say that in the video as a follow-up design choice."
+
+### SHOW — Code path (optional, 30 sec)
+
+**File:** `file_index_manager/file_index_manager.py` — `range_search` branch on `field_index == schema.pk_index`
+
+### SAY
+
+> "This is why reading the experiment setup matters more than memorizing slogans: **equality row tests the index; range row tests heap fallback** with our generator."
 
 ### SHOW — Files per strategy
 
 ```bash
-# heap: house.db catalog.db
-# hash: + hash_item.db
-# bplus: + btree_item.db
+ls -1 *.db   # after a run: item.db, catalog.db, plus hash_item.db or btree_item.db
 ```
 
-### SAY
+### SAY (close 12.2)
 
-> "Different index files appear on disk depending on strategy, but the query processor and file layer interface stay the same."
+> "Summary: **heap loses equality**; **indexes win**; **B+ tree beats hash at small N** in our table; **range is a tie** because we ranged on **budget**, not PK — exactly what the assignment’s hash fallback rule implies."
 
 ---
 
-## 12.3 — Experiment 3: Buffer pool size (~3 min)
+## 12.3 — Experiment 3: Buffer pool size (~4 min)
 
 ### SAY (setup)
 
-> "Experiment three fixes the workload to random searches and B+ tree index with LRU. We vary buffer pool size across 4, 8, 16, 32, and 64 pages."
+> "Experiment three holds the workload steady: **random PK equality**, **B+ tree index**, **LRU**. We only change `buffer_pool_size` across four, eight, sixteen, thirty-two, and sixty-four. Full run includes inserts plus queries — no stats reset — so this shows **overall** sensitivity to pool size for a realistic mixed phase."
 
-### SHOW — Table
+### SHOW — Table (`EXPERIMENTS.md`)
 
 | Buffer Size | I/Os | Hit Rate |
 |-------------|------|----------|
@@ -629,19 +668,33 @@ versus `"MRU"`
 | 32 | 247 | 99.3% |
 | 64 | 247 | 99.3% |
 
-### SAY (interpretation)
+### SAY — Winners, losers, and textbook alignment
 
-> "I/O drops sharply as we grow from four to sixteen frames, and hit rate climbs to about ninety-nine percent. After sixteen, results plateau — the working set for this workload fits in sixteen frames, so larger pools do not help much. This shows the buffer is doing its job: caching hot pages and reducing disk traffic until diminishing returns."
+> "**Winner: larger pools — up to a point.** At four frames we are the loser: sixteen hundred eighty-two I/Os and thirty-three percent hits — the working set does not fit. **Sixteen frames is the knee of the curve:** I/O drops to two forty-seven and hit rate hits **ninety-nine point three percent**. **Thirty-two and sixty-four tie sixteen** — no further gain. **Losers after sixteen: paying for RAM you do not need** in this workload.
+>
+> This experiment **does** match textbook intuition: bigger buffer → fewer disk reads → higher hit rate → **diminishing returns** once the hot set fits. The interesting number is **where** saturation happens — about **sixteen pages** for one hundred rows, a small B+ tree, and catalog/data files — not the exact I/O counts.
+>
+> Why plateau? After sixteen, almost every repeated access to the few btree pages and frequently used data pages is a **cache hit**; extra frames stay empty or redundant. That is the story graders want: **buffer pool masks disk latency until working set fits.**"
 
-### SHOW — `config.json` buffer line
+### SHOW — `config.json`
 
 ```json
 "buffer_pool_size": 16,
+"index_strategy": "bplus_tree",
+"replacement_policy": "LRU"
 ```
+
+### SAY (close 12.3)
+
+> "Only `buffer_pool_size` changes; the engine code is identical. This is the clearest of our three experiments: **behavior matches theory** because the workload directly stress-tests cache capacity."
+
+---
+
+## 12 — Tie experiments together (~45 sec)
 
 ### SAY
 
-> "Graders can change only this value and see the effect immediately."
+> "Quick recap. **Experiment one:** MRU beat LRU in our table because **repeated full scans plus four frames** are not the same as the lecture’s single sequential pass — explain, do not apologize. **Experiment two:** indexes beat heap on equality; **B+ tree beat hash at small N**; range was a **three-way tie** because we ranged on **non-PK budget**. **Experiment three:** matches theory — pool growth cuts I/O until the working set fits around sixteen frames. The PDF wants **honest setup plus reasoning**, not a specific magic ordering in every cell."
 
 ---
 
@@ -700,6 +753,11 @@ python3 archive.py cfg_hash.json input.txt && ls *.db
 
 # 11.4
 ls -lh house.db catalog.db
+
+# 12 — all tables
+cat EXPERIMENTS.md
+```
+
 
 # 12 — all tables
 cat EXPERIMENTS.md
